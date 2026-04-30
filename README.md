@@ -36,7 +36,7 @@ If a Provider you're looking for is not yet supported you can always [extend Pri
 
 ## Author
 
-This addon is developed by [InfoFactory](https://infofactory.io).
+This addon is developed by [infoFactory](https://infofactory.it).
 
 ## License
 
