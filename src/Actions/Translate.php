@@ -232,8 +232,15 @@ class Translate extends Action
         return $result;
     }
 
-    private function translateBard(array $origin, array $item, $targetLocaleName, Collection $fieldData)
+    /**
+     * @param  array<string, mixed>|string  $origin  ProseMirror document array, or HTML/plain string when Bard stores text as a string
+     */
+    private function translateBard(array|string $origin, array $item, $targetLocaleName, Collection $fieldData)
     {
+        if (is_string($origin)) {
+            return $this->translateValue($origin, $targetLocaleName);
+        }
+
         $field = $fieldData->get('field');
         $augmentor = new Augmentor((new Bard)->setField($field));
         $augmentedValue = $augmentor->augment($origin);
