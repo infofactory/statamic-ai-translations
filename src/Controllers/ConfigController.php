@@ -2,6 +2,7 @@
 
 namespace Infofactory\StatamicAiTranslations\Controllers;
 
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Str;
 use Statamic\Facades\Blueprint;
 use Statamic\Facades\YAML;
@@ -74,5 +75,16 @@ class ConfigController extends Controller
         $data = $fields->process()->values()->toArray();
 
         ConfigWriter::writeMany('statamic-ai-translations', $data);
+    }
+
+    /**
+     * Returns the status of a queued translation so the Control Panel can poll
+     * for completion.
+     */
+    public function translationStatus(string $key)
+    {
+        return response()->json(
+            Cache::get($key, ['status' => 'unknown'])
+        );
     }
 }
