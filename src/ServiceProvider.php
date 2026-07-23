@@ -13,6 +13,10 @@ class ServiceProvider extends AddonServiceProvider
         __DIR__.'/../resources/js/ai-translations.js'
     ];
 
+    protected $stylesheets = [
+        __DIR__.'/../resources/css/ai-translations.css'
+    ];
+
     public function bootAddon()
     {
         // Register permissions

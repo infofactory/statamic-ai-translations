@@ -1,0 +1,47 @@
+.toasted.statamic.ai-translations-toast {
+  padding: 0.75rem 0 0.75rem 1rem;
+}
+
+.ai-translations-toast__content {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  min-width: 14rem;
+}
+
+.ai-translations-toast__label {
+  line-height: 1.35;
+}
+
+.ai-translations-toast__bar {
+  position: relative;
+  height: 0.25rem;
+  overflow: hidden;
+  border-radius: 9999px;
+  background: rgba(255, 255, 255, 0.25);
+}
+
+.ai-translations-toast__bar::after {
+  content: '';
+  display: block;
+  height: 100%;
+  width: var(--progress, 0%);
+  border-radius: inherit;
+  background: currentColor;
+  transition: width 0.3s ease;
+}
+
+.ai-translations-toast__bar.is-indeterminate::after {
+  width: 35%;
+  transition: none;
+  animation: ai-translations-toast-indeterminate 1.2s ease-in-out infinite;
+}
+
+@keyframes ai-translations-toast-indeterminate {
+  0% {
+    transform: translateX(-120%);
+  }
+  100% {
+    transform: translateX(320%);
+  }
+}

@@ -11,33 +11,47 @@ Statamic.$callbacks.add('translationBusy', function () {
 // Polls the translation status endpoint until the queued job is done, showing
 // a live progress count, then reloads so the translated content shows up.
 Statamic.$callbacks.add('pollTranslation', function (statusUrl) {
+  const buildToastHtml = function (label, pct) {
+    const indeterminate = pct === null;
+    const barClass =
+      'ai-translations-toast__bar' +
+      (indeterminate ? ' is-indeterminate' : '');
+    const barStyle = indeterminate ? '' : ' style="--progress: ' + pct + '%"';
+
+    return (
+      '<div class="ai-translations-toast__content">' +
+      '<div class="ai-translations-toast__label"></div>' +
+      '<div class="' +
+      barClass +
+      '"' +
+      barStyle +
+      '></div>' +
+      '</div>'
+    );
+  };
+
   // Use $toasted directly (not $toast) so we get a toast instance we can keep
   // updating in place instead of stacking new toasts.
   const toast =
     Statamic.$toasted && Statamic.$toasted.show
-      ? Statamic.$toasted.show(__('statamic-ai-translations::cp.toast.in_progress'), {
+      ? Statamic.$toasted.show(buildToastHtml('', null), {
           theme: 'statamic',
           position: 'bottom-left',
           duration: null,
+          className: 'ai-translations-toast',
         })
       : null;
 
-  // Give the text some breathing room: the statamic theme leaves it flush
-  // against the left/right edges. Set inline so we don't need a CSS asset.
-  if (toast && toast.el && toast.el.style) {
-    toast.el.style.padding = '0.75rem 1rem';
+  // Set the initial label via textContent so we don't need to escape HTML.
+  if (toast && toast.el) {
+    const labelEl = toast.el.querySelector('.ai-translations-toast__label');
+    if (labelEl) {
+      labelEl.textContent = __('statamic-ai-translations::cp.toast.in_progress');
+    }
   }
 
   const close = function () {
     if (toast && typeof toast.goAway === 'function') toast.goAway(0);
-  };
-
-  // Textual progress bar (████████░░░░░░░░) built from block glyphs so it
-  // renders in a plain-text toast without needing any icon font.
-  const progressBar = function (pct) {
-    const cells = 16;
-    const filled = Math.round((pct / 100) * cells);
-    return '█'.repeat(filled) + '░'.repeat(cells - filled);
   };
 
   const progressLabel = function (data) {
@@ -54,7 +68,6 @@ Statamic.$callbacks.add('pollTranslation', function (statusUrl) {
 
     const pct = Math.min(100, Math.round((done / total) * 100));
     let label = __('statamic-ai-translations::cp.toast.in_progress_pct', {
-      bar: progressBar(pct),
       pct: pct,
       done: done,
       total: total,
@@ -69,6 +82,32 @@ Statamic.$callbacks.add('pollTranslation', function (statusUrl) {
     }
 
     return label;
+  };
+
+  // Update label + bar in place so the toast close action is preserved
+  // (toast.text() would wipe the whole node via innerHTML).
+  const updateToast = function (data) {
+    if (!toast || !toast.el) return;
+
+    const labelEl = toast.el.querySelector('.ai-translations-toast__label');
+    const barEl = toast.el.querySelector('.ai-translations-toast__bar');
+    if (!labelEl || !barEl) return;
+
+    const done = typeof data.segments === 'number' ? data.segments : 0;
+    const total =
+      typeof data.total_segments === 'number' ? data.total_segments : 0;
+
+    labelEl.textContent = progressLabel(data);
+
+    if (total <= 0) {
+      barEl.classList.add('is-indeterminate');
+      barEl.style.removeProperty('--progress');
+      return;
+    }
+
+    const pct = Math.min(100, Math.round((done / total) * 100));
+    barEl.classList.remove('is-indeterminate');
+    barEl.style.setProperty('--progress', pct + '%');
   };
 
   const poll = function () {
@@ -112,10 +151,8 @@ Statamic.$callbacks.add('pollTranslation', function (statusUrl) {
           return;
         }
 
-        // pending / running → update the live progress label
-        if (toast && typeof toast.text === 'function') {
-          toast.text(progressLabel(data));
-        }
+        // pending / running → update the live progress label + bar
+        updateToast(data);
 
         setTimeout(poll, 3000);
       })
