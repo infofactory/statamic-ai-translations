@@ -20,4 +20,14 @@ return [
             'placeholder' => 'Usa un tono cordiale e amichevole...',
         ],
     ],
+    'toast' => [
+        'busy' => 'Una traduzione è già in corso per questa voce.',
+        'in_progress' => 'Traduzione in corso…',
+        'in_progress_fields' => 'Traduzione in corso… :done campi',
+        'in_progress_pct' => 'Traduzione in corso… :bar :pct% · :done di :total campi',
+        'entry_progress' => ' (voce :done/:total)',
+        'completed_with_failures' => 'Traduzione completata con :count voce fallita|Traduzione completata con :count voci fallite',
+        'completed' => 'Traduzione completata',
+        'failed' => 'Traduzione fallita: :message',
+    ],
 ];

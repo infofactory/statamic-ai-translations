@@ -5,7 +5,7 @@ Statamic.$callbacks.add('reloadPage', function () {
 // Shown when the action is triggered but a translation for that entry is
 // already running (the server-side lock rejected a duplicate).
 Statamic.$callbacks.add('translationBusy', function () {
-  Statamic.$toast.info('Una traduzione è già in corso per questa voce.');
+  Statamic.$toast.info(__('statamic-ai-translations::cp.toast.busy'));
 });
 
 // Polls the translation status endpoint until the queued job is done, showing
@@ -15,7 +15,7 @@ Statamic.$callbacks.add('pollTranslation', function (statusUrl) {
   // updating in place instead of stacking new toasts.
   const toast =
     Statamic.$toasted && Statamic.$toasted.show
-      ? Statamic.$toasted.show('Traduzione in corso…', {
+      ? Statamic.$toasted.show(__('statamic-ai-translations::cp.toast.in_progress'), {
           theme: 'statamic',
           position: 'bottom-left',
           duration: null,
@@ -48,25 +48,24 @@ Statamic.$callbacks.add('pollTranslation', function (statusUrl) {
     // Total not known yet (the job is still counting) → indeterminate label.
     if (total <= 0) {
       return done > 0
-        ? 'Traduzione in corso… ' + done + ' campi'
-        : 'Traduzione in corso…';
+        ? __('statamic-ai-translations::cp.toast.in_progress_fields', { done: done })
+        : __('statamic-ai-translations::cp.toast.in_progress');
     }
 
     const pct = Math.min(100, Math.round((done / total) * 100));
-    let label =
-      'Traduzione in corso… ' +
-      progressBar(pct) +
-      ' ' +
-      pct +
-      '% · ' +
-      done +
-      ' di ' +
-      total +
-      ' campi';
+    let label = __('statamic-ai-translations::cp.toast.in_progress_pct', {
+      bar: progressBar(pct),
+      pct: pct,
+      done: done,
+      total: total,
+    });
 
     // Multiple entries → also show which entry we're on.
     if (typeof data.total === 'number' && data.total > 1) {
-      label += ' (voce ' + (data.done || 0) + '/' + data.total + ')';
+      label += __('statamic-ai-translations::cp.toast.entry_progress', {
+        done: data.done || 0,
+        total: data.total,
+      });
     }
 
     return label;
@@ -84,26 +83,32 @@ Statamic.$callbacks.add('pollTranslation', function (statusUrl) {
           // Some entries failed but others were translated: warn, then give
           // the user a moment to read the toast before reloading.
           if (data.failed_entries > 0) {
-            Statamic.$toast.error(
-              'Traduzione completata con ' +
-                data.failed_entries +
-                (data.failed_entries === 1 ? ' voce fallita' : ' voci fallite') +
-                (data.message ? ': ' + data.message : '')
+            let message = __n(
+              'statamic-ai-translations::cp.toast.completed_with_failures',
+              data.failed_entries
             );
+            if (data.message) {
+              message += ': ' + data.message;
+            }
+            Statamic.$toast.error(message);
             setTimeout(function () {
               window.location.reload();
             }, 4000);
             return;
           }
 
-          Statamic.$toast.success('Traduzione completata');
+          Statamic.$toast.success(__('statamic-ai-translations::cp.toast.completed'));
           window.location.reload();
           return;
         }
 
         if (data.status === 'failed') {
           close();
-          Statamic.$toast.error('Traduzione fallita: ' + (data.message || ''));
+          Statamic.$toast.error(
+            __('statamic-ai-translations::cp.toast.failed', {
+              message: data.message || '',
+            })
+          );
           return;
         }
 

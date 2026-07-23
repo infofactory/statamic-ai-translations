@@ -20,4 +20,14 @@ return [
             'placeholder' => 'Use a cordial and friendly tone and...',
         ],
     ],
+    'toast' => [
+        'busy' => 'A translation is already in progress for this entry.',
+        'in_progress' => 'Translation in progress…',
+        'in_progress_fields' => 'Translation in progress… :done fields',
+        'in_progress_pct' => 'Translation in progress… :bar :pct% · :done of :total fields',
+        'entry_progress' => ' (entry :done/:total)',
+        'completed_with_failures' => 'Translation completed with :count failed entry|Translation completed with :count failed entries',
+        'completed' => 'Translation completed',
+        'failed' => 'Translation failed: :message',
+    ],
 ];
