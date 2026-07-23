@@ -38,4 +38,11 @@ return [
      * dies mid-job. Should comfortably exceed the longest expected job.
      */
     'lock_ttl' => 3600,
+
+    /*
+     * When true, translations run in a queued job with CP progress polling.
+     * When false (default), translations run inline in the request and the
+     * page reloads on completion — same behaviour as before background jobs.
+     */
+    'use_queue' => env('STATAMIC_AI_TRANSLATIONS_USE_QUEUE', false),
 ];

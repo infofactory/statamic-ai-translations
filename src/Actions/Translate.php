@@ -388,9 +388,9 @@ class Translate extends Action
     /**
      * Main entry point for the translation action.
      *
-     * Instead of translating inline (which can take minutes and time out the
-     * HTTP request on long pages), it queues a background job and returns a
-     * callback so the Control Panel can poll for completion.
+     * When use_queue is enabled, translations run in a background job and the
+     * Control Panel polls for completion. Otherwise they run inline and the
+     * page reloads when finished.
      *
      * @param mixed $items Collection of items to translate
      * @param array $values Additional values from the action form (unused)
@@ -398,46 +398,73 @@ class Translate extends Action
      */
     public function run($items, $values)
     {
-        $lockTtl = (int) config('statamic-ai-translations.lock_ttl', 3600);
-
-        // Acquire a per entry+locale lock so the same translation can't be
-        // queued twice (e.g. a double click, or editing while it runs).
-        // Cache::add is atomic: it only succeeds if the key doesn't exist yet.
-        $entries = [];
-        $skippedNoOrigin = 0;
-        foreach ($items as $item) {
-            // Origin-locale entries have nothing to translate from. Skip them
-            // here so one bad selection can't fail the whole queued batch.
-            if (! $item->hasOrigin()) {
-                $skippedNoOrigin++;
-                continue;
-            }
-
-            $lockKey = 'ai-translations:lock:'.$item->id().':'.$item->locale();
-            if (! Cache::add($lockKey, true, now()->addSeconds($lockTtl))) {
-                continue; // already being translated
-            }
-            $entries[] = [
-                'id' => $item->id(),
-                'locale' => $item->locale(),
-                'lock' => $lockKey,
-            ];
+        if (! config('statamic-ai-translations.use_queue')) {
+            return $this->runSynchronously($items);
         }
 
-        if (empty($entries)) {
-            // Nothing translatable was selected: surface the origin problem
-            // immediately (like the old synchronous flow did) instead of
-            // queueing a job doomed to fail.
-            if ($skippedNoOrigin > 0) {
-                throw new \Exception('This action is only available for items with an origin.');
-            }
+        return $this->runViaQueue($items);
+    }
 
-            // Everything selected is already being translated.
-            return [
-                'message' => false,
-                'callback' => ['translationBusy'],
-            ];
+    /**
+     * Translate selected entries inline in the current request, using the same
+     * per entry+locale locks and batch resilience as the queued path.
+     *
+     * @param mixed $items
+     * @return array
+     */
+    private function runSynchronously($items): array
+    {
+        [$locked, $skippedNoOrigin] = $this->acquireLocks($items);
+
+        if (empty($locked)) {
+            return $this->emptySelectionResponse($skippedNoOrigin);
         }
+
+        $succeeded = 0;
+        $lastError = null;
+
+        foreach ($locked as $entry) {
+            try {
+                $this->translateEntry($entry['item']);
+                $succeeded++;
+            } catch (\Throwable $e) {
+                // One entry failing must not abort the rest of the batch.
+                report($e);
+                $lastError = $e;
+            } finally {
+                Cache::forget($entry['lock']);
+            }
+        }
+
+        if ($succeeded === 0 && $lastError) {
+            throw $lastError;
+        }
+
+        return [
+            'message' => false,
+            'callback' => ['reloadPage'],
+        ];
+    }
+
+    /**
+     * Queue translations and return a CP poll callback.
+     *
+     * @param mixed $items
+     * @return array
+     */
+    private function runViaQueue($items): array
+    {
+        [$locked, $skippedNoOrigin] = $this->acquireLocks($items);
+
+        if (empty($locked)) {
+            return $this->emptySelectionResponse($skippedNoOrigin);
+        }
+
+        $entries = array_map(fn (array $entry) => [
+            'id' => $entry['item']->id(),
+            'locale' => $entry['item']->locale(),
+            'lock' => $entry['lock'],
+        ], $locked);
 
         // Unique key the job writes its status to and the frontend polls.
         $statusKey = 'ai-translations:'.Str::uuid()->toString();
@@ -458,6 +485,59 @@ class Translate extends Action
                 'pollTranslation',
                 cp_route('statamic-ai-translations.translation-status', ['key' => $statusKey]),
             ],
+        ];
+    }
+
+    /**
+     * Acquire a per entry+locale lock for each translatable item.
+     *
+     * @param mixed $items
+     * @return array{0: list<array{item: mixed, lock: string}>, 1: int}
+     */
+    private function acquireLocks($items): array
+    {
+        $lockTtl = (int) config('statamic-ai-translations.lock_ttl', 3600);
+        $locked = [];
+        $skippedNoOrigin = 0;
+
+        foreach ($items as $item) {
+            // Origin-locale entries have nothing to translate from. Skip them
+            // so one bad selection can't fail the whole batch.
+            if (! $item->hasOrigin()) {
+                $skippedNoOrigin++;
+                continue;
+            }
+
+            $lockKey = 'ai-translations:lock:'.$item->id().':'.$item->locale();
+            // Cache::add is atomic: it only succeeds if the key doesn't exist yet.
+            if (! Cache::add($lockKey, true, now()->addSeconds($lockTtl))) {
+                continue; // already being translated
+            }
+
+            $locked[] = [
+                'item' => $item,
+                'lock' => $lockKey,
+            ];
+        }
+
+        return [$locked, $skippedNoOrigin];
+    }
+
+    /**
+     * Response when nothing could be locked for translation.
+     *
+     * @return array
+     */
+    private function emptySelectionResponse(int $skippedNoOrigin): array
+    {
+        if ($skippedNoOrigin > 0) {
+            throw new \Exception('This action is only available for items with an origin.');
+        }
+
+        // Everything selected is already being translated.
+        return [
+            'message' => false,
+            'callback' => ['translationBusy'],
         ];
     }
 

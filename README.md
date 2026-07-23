@@ -34,6 +34,16 @@ You can check which providers are supported and how to configure them following 
 
 If a Provider you're looking for is not yet supported you can always [extend Prism with a Custom Provider](https://prismphp.com/advanced/custom-providers.html).
 
+### Background queue (optional)
+
+By default, translations run inline in the Control Panel request. To process them in a background job with progress polling, set:
+
+```bash
+STATAMIC_AI_TRANSLATIONS_USE_QUEUE=true
+```
+
+A queue worker must be running (`php artisan queue:work`).
+
 ## Author
 
 This addon is developed by [infoFactory](https://infofactory.it).
