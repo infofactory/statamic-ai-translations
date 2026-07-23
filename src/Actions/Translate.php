@@ -14,7 +14,9 @@ use Prism\Prism\Facades\Prism;
 use Statamic\Fields\Blueprint;
 use Illuminate\Support\Collection;
 use Statamic\Fieldtypes\Bard\Augmentor;
+use Illuminate\Support\Facades\Cache;
 use Prism\Prism\ValueObjects\Messages\UserMessage;
+use Infofactory\StatamicAiTranslations\Jobs\TranslateEntryJob;
 
 /**
  * Handles AI-powered translation of Statamic content
@@ -24,6 +26,23 @@ use Prism\Prism\ValueObjects\Messages\UserMessage;
  */
 class Translate extends Action
 {
+    /**
+     * Cache key the translation progress is reported to (set per entry by the
+     * queued job). When null, progress reporting is skipped.
+     */
+    private ?string $progressKey = null;
+
+    /**
+     * When true, translateValue() tallies segments instead of calling the AI.
+     * Used to compute the total number of segments up front for the progress
+     * bar, walking the exact same fields as the real translation.
+     */
+    private bool $countOnly = false;
+
+    /**
+     * Running total of segments seen during a count pass.
+     */
+    private int $segmentCount = 0;
 
     /**
      * Recursively scans through all fields to identify which ones are translatable
@@ -295,6 +314,14 @@ class Translate extends Action
             return null;
         }
 
+        // Count-only pass: tally this segment and skip the (slow, paid) AI
+        // call so we can report an accurate total up front.
+        if ($this->countOnly) {
+            $this->segmentCount++;
+
+            return $value;
+        }
+
         // Build the system prompt with translation instructions
         $systemPrompt = 'You are a translator that translates text from one language to another. '.
             'Keep the structure intact. Only translate the text. '.
@@ -308,42 +335,263 @@ class Translate extends Action
         // Add the target language to the prompt
         $systemPrompt .= "\n\nTranslate the following text to $targetLocaleName.";
 
-        // Call the AI translation service (Prism)
-        $response = Prism::text()
+        // Call the AI translation service (Prism).
+        // Prism defaults max output tokens to 2048, which truncates long HTML
+        // (Bard) fields and triggers "max tokens exceeded". null = let the
+        // provider use its own (model) maximum, effectively removing the cap.
+        $pending = Prism::text()
             ->using(
                 config('statamic-ai-translations.provider'),
                 config('statamic-ai-translations.model')
             )
+            ->withMaxTokens(config('statamic-ai-translations.max_tokens'))
+            // Laravel's HTTP client defaults to 30s, too short for large fields.
+            ->withClientOptions(['timeout' => config('statamic-ai-translations.request_timeout', 600)])
             ->withSystemPrompt($systemPrompt)
-            ->withMessages([new UserMessage($value)])
-            ->asText();
+            ->withMessages([new UserMessage($value)]);
+
+        // On reasoning models (e.g. gpt-5), reasoning tokens add a lot of
+        // latency. Translation doesn't need deep reasoning, so a low/minimal
+        // effort makes long fields far faster (and cheaper). Set to null in the
+        // config for non-reasoning models that reject the parameter.
+        if ($effort = config('statamic-ai-translations.reasoning_effort')) {
+            $pending->withProviderOptions(['reasoning' => ['effort' => $effort]]);
+        }
+
+        $response = $pending->asText();
 
         // Add a small delay to prevent hitting rate limits
         usleep(500000); // 500ms
+
+        // Report progress (one translated field/segment) so the CP toast can
+        // show a live count.
+        $this->bumpProgress();
 
         return $response->text;
     }
 
     /**
-     * Main entry point for the translation action
+     * Increments the translated-segment counter in the progress cache entry,
+     * preserving the status/total/done fields written by the queued job.
+     */
+    private function bumpProgress(): void
+    {
+        if (! $this->progressKey) {
+            return;
+        }
+
+        $status = Cache::get($this->progressKey, []);
+        $status['segments'] = ($status['segments'] ?? 0) + 1;
+        Cache::put($this->progressKey, $status, now()->addHour());
+    }
+
+    /**
+     * Main entry point for the translation action.
      *
-     * This method is called when the translation action is triggered in the Statamic control panel.
-     * It handles the entire translation process, including:
-     * 1. Validating the item has an origin
-     * 2. Determining the target locale
-     * 3. Identifying translatable fields
-     * 4. Translating the content
-     * 5. Saving the translated content back to the item
+     * When use_queue is enabled, translations run in a background job and the
+     * Control Panel polls for completion. Otherwise they run inline and the
+     * page reloads when finished.
      *
-     * @param mixed $items Collection of items to translate (typically contains one item)
-     * @param array $values Additional values from the action form (unused in this implementation)
-     * @return void
-     * @throws \Exception If the item doesn't have an origin
+     * @param mixed $items Collection of items to translate
+     * @param array $values Additional values from the action form (unused)
+     * @return array
      */
     public function run($items, $values)
     {
-        // Get the first (and typically only) item to translate
-        $item = $items->first();
+        if (! config('statamic-ai-translations.use_queue')) {
+            return $this->runSynchronously($items);
+        }
+
+        return $this->runViaQueue($items);
+    }
+
+    /**
+     * Translate selected entries inline in the current request, using the same
+     * per entry+locale locks and batch resilience as the queued path.
+     *
+     * @param mixed $items
+     * @return array
+     */
+    private function runSynchronously($items): array
+    {
+        [$locked, $skippedNoOrigin] = $this->acquireLocks($items);
+
+        if (empty($locked)) {
+            return $this->emptySelectionResponse($skippedNoOrigin);
+        }
+
+        $succeeded = 0;
+        $lastError = null;
+
+        foreach ($locked as $entry) {
+            try {
+                $this->translateEntry($entry['item']);
+                $succeeded++;
+            } catch (\Throwable $e) {
+                // One entry failing must not abort the rest of the batch.
+                report($e);
+                $lastError = $e;
+            } finally {
+                Cache::forget($entry['lock']);
+            }
+        }
+
+        if ($succeeded === 0 && $lastError) {
+            throw $lastError;
+        }
+
+        return [
+            'message' => false,
+            'callback' => ['reloadPage'],
+        ];
+    }
+
+    /**
+     * Queue translations and return a CP poll callback.
+     *
+     * @param mixed $items
+     * @return array
+     */
+    private function runViaQueue($items): array
+    {
+        [$locked, $skippedNoOrigin] = $this->acquireLocks($items);
+
+        if (empty($locked)) {
+            return $this->emptySelectionResponse($skippedNoOrigin);
+        }
+
+        $entries = array_map(fn (array $entry) => [
+            'id' => $entry['item']->id(),
+            'locale' => $entry['item']->locale(),
+            'lock' => $entry['lock'],
+        ], $locked);
+
+        // Unique key the job writes its status to and the frontend polls.
+        $statusKey = 'ai-translations:'.Str::uuid()->toString();
+
+        Cache::put($statusKey, [
+            'status' => 'pending',
+            'total' => count($entries),
+            'done' => 0,
+            'segments' => 0,
+            'total_segments' => 0,
+        ], now()->addHour());
+
+        TranslateEntryJob::dispatch($entries, $statusKey);
+
+        return [
+            'message' => false,
+            'callback' => [
+                'pollTranslation',
+                cp_route('statamic-ai-translations.translation-status', ['key' => $statusKey]),
+            ],
+        ];
+    }
+
+    /**
+     * Acquire a per entry+locale lock for each translatable item.
+     *
+     * @param mixed $items
+     * @return array{0: list<array{item: mixed, lock: string}>, 1: int}
+     */
+    private function acquireLocks($items): array
+    {
+        $lockTtl = (int) config('statamic-ai-translations.lock_ttl', 3600);
+        $locked = [];
+        $skippedNoOrigin = 0;
+
+        foreach ($items as $item) {
+            // Origin-locale entries have nothing to translate from. Skip them
+            // so one bad selection can't fail the whole batch.
+            if (! $item->hasOrigin()) {
+                $skippedNoOrigin++;
+                continue;
+            }
+
+            $lockKey = 'ai-translations:lock:'.$item->id().':'.$item->locale();
+            // Cache::add is atomic: it only succeeds if the key doesn't exist yet.
+            if (! Cache::add($lockKey, true, now()->addSeconds($lockTtl))) {
+                continue; // already being translated
+            }
+
+            $locked[] = [
+                'item' => $item,
+                'lock' => $lockKey,
+            ];
+        }
+
+        return [$locked, $skippedNoOrigin];
+    }
+
+    /**
+     * Response when nothing could be locked for translation.
+     *
+     * @return array
+     */
+    private function emptySelectionResponse(int $skippedNoOrigin): array
+    {
+        if ($skippedNoOrigin > 0) {
+            throw new \Exception('This action is only available for items with an origin.');
+        }
+
+        // Everything selected is already being translated.
+        return [
+            'message' => false,
+            'callback' => ['translationBusy'],
+        ];
+    }
+
+    /**
+     * Translates a single entry and saves it. This is the heavy lifting that
+     * runs inside the queued job.
+     *
+     * @param \Statamic\Entries\Entry $item
+     * @param string|null $progressKey Cache key to report per-field progress to
+     * @return void
+     * @throws \Exception If the item doesn't have an origin
+     */
+    public function translateEntry($item, ?string $progressKey = null)
+    {
+        $this->progressKey = $progressKey;
+        $this->countOnly = false;
+
+        // Save the translated content back to the item
+        $item->data($this->buildTranslatedData($item));
+        $item->save();
+    }
+
+    /**
+     * Counts how many segments (individual AI calls) translating this entry
+     * would make, without calling the AI or saving anything. Used to report a
+     * total up front so the Control Panel can show a determinate progress bar.
+     *
+     * @param \Statamic\Entries\Entry $item
+     * @return int
+     * @throws \Exception If the item doesn't have an origin
+     */
+    public function countSegments($item): int
+    {
+        $this->countOnly = true;
+        $this->segmentCount = 0;
+
+        $this->buildTranslatedData($item);
+
+        $this->countOnly = false;
+
+        return $this->segmentCount;
+    }
+
+    /**
+     * Builds the translated data for an entry by walking its translatable
+     * fields. Shared by the real translation and the count-only pass; the
+     * difference is whether translateValue() actually calls the AI.
+     *
+     * @param \Statamic\Entries\Entry $item
+     * @return array
+     * @throws \Exception If the item doesn't have an origin
+     */
+    private function buildTranslatedData($item): array
+    {
         $hasOrigin = $item->hasOrigin();
 
         // Ensure the item has an origin to translate from
@@ -377,19 +625,10 @@ class Translate extends Action
         $translatedData = $this->translateFields($originData, $currentData, $translatableFields, $handlesToTranslate, $targetLocaleName);
 
         // Merge existing translations with newly translated content
-        $itemData = array_merge(
+        return array_merge(
             $currentData,
             $translatedData,
         );
-
-        // Save the translated content back to the item
-        $item->data($itemData);
-        $item->save();
-
-        return [
-            'message' => false,
-            'callback' => ['reloadPage'],
-        ];
     }
 
     /**
